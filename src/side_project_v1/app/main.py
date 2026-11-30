@@ -2,7 +2,7 @@ import os
 from datetime import date
 
 from clerk_backend_api import Clerk
-from fastapi import Depends, FastAPI, HTTPException, Response
+from fastapi import Depends, FastAPI, HTTPException, Query, Response
 from fastapi.encoders import jsonable_encoder
 from langchain_core.exceptions import OutputParserException
 from openai import APIConnectionError, InternalServerError, RateLimitError
@@ -147,14 +147,26 @@ def create_enquiry(
 
 @app.get("/api/v1/enquiries", dependencies=[Depends(require_user)])
 def get_enquiries(
+    hotel_id: int | None = Query(default=None, gt=0),
     session: Session = Depends(get_db),
     user: OrganizationUser = Depends(require_organization_user),
 ):
+
+    if hotel_id is not None:
+        check_hotel_access(
+            session=session,
+            hotel_id=hotel_id,
+            user=user,
+        )
+
     query = (
         select(Enquiry)
         .join(Hotel, Enquiry.hotel_id == Hotel.id)
         .where(Hotel.clerk_organization_id == user.org_id)
     )
+
+    if hotel_id is not None:
+        query = query.where(Enquiry.hotel_id == hotel_id)
 
     if not user.is_admin:
         query = query.join(
@@ -167,6 +179,7 @@ def get_enquiries(
     return [
         {
             "id": e.id,
+            "hotel_id": e.hotel_id,
             "email": e.email_content,
             "status": e.status,
             "created_at": e.created_at,

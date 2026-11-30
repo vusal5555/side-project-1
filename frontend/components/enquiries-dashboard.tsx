@@ -34,6 +34,7 @@ import HotelPicker from "@/components/hotel-picker";
 
 export type EnquirySummary = {
   id: number;
+  hotel_id?: number | null;
   status: string;
   email?: string | null;
   email_content?: string | null;
@@ -61,6 +62,8 @@ type EnquiryDetail = {
 };
 
 const ENQUIRIES_PER_PAGE = 10;
+
+type HotelOption = { id: number; name: string };
 
 type View = "overview" | "inbox";
 type Filter = "all" | "needs_review" | "approved";
@@ -180,6 +183,18 @@ export default function EnquiriesDashboard({
   const [filter, setFilter] = useState<Filter>("all");
   const [query, setQuery] = useState("");
   const [page, setPage] = useState(1);
+  // Active property filter for both Overview and the shared inbox.
+  const [selectedHotelId, setSelectedHotelId] = useState<number | null>(null);
+  const [hotels, setHotels] = useState<HotelOption[]>([]);
+  const [hotelsLoading, setHotelsLoading] = useState(true);
+  const [hotelsError, setHotelsError] = useState("");
+  const [scopedResult, setScopedResult] = useState<{
+    orgId: string;
+    hotelId: number;
+    enquiries: EnquirySummary[];
+  } | null>(null);
+  const [scopedLoading, setScopedLoading] = useState(false);
+  const [scopedError, setScopedError] = useState("");
   const [mobileNav, setMobileNav] = useState(false);
   const [showNew, setShowNew] = useState(false);
   const [newEmail, setNewEmail] = useState("");
@@ -214,25 +229,115 @@ export default function EnquiriesDashboard({
       setSelectedId(null);
       setShowNew(false);
       setNewHotelId(null);
+      setSelectedHotelId(null);
+      setScopedResult(null);
+      setHotels([]);
       setPage(1);
       router.refresh();
     }
   }, [organizationLoaded, activeOrgId, router]);
 
-  const total = enquiries.length;
-  const pending = enquiries.filter((e) => e.status === "needs_review").length;
-  const approved = enquiries.filter((e) => e.status === "approved").length;
+  // Load just the hotels this user can select (admins: org hotels; staff: assigned hotels).
+  useEffect(() => {
+    if (!organizationLoaded || !activeOrgId) {
+      setHotels([]);
+      setHotelsLoading(false);
+      return;
+    }
+    const controller = new AbortController();
+    setHotelsLoading(true);
+    setHotelsError("");
+    setHotels([]);
+    fetch("/backend/hotels", { cache: "no-store", signal: controller.signal })
+      .then(async (response) => {
+        if (!response.ok)
+          throw new Error(`Couldn't load hotels (${response.status})`);
+        return (await response.json()) as HotelOption[];
+      })
+      .then((data) => {
+        if (!controller.signal.aborted) setHotels(data);
+      })
+      .catch((error: unknown) => {
+        if (!controller.signal.aborted)
+          setHotelsError(
+            error instanceof Error ? error.message : "Couldn't load hotels",
+          );
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setHotelsLoading(false);
+      });
+    return () => controller.abort();
+  }, [activeOrgId, organizationLoaded]);
+
+  // "All hotels" uses the server-rendered list. A selected hotel requests a
+  // permission-checked list from FastAPI via the same authenticated gateway.
+  // Rerun after router.refresh() updates the parent enquiries prop.
+  useEffect(() => {
+    if (!organizationLoaded || !activeOrgId || selectedHotelId === null) {
+      setScopedResult(null);
+      setScopedLoading(false);
+      setScopedError("");
+      return;
+    }
+    const controller = new AbortController();
+    setScopedResult(null);
+    setScopedLoading(true);
+    setScopedError("");
+    fetch(`/backend/enquiries?hotel_id=${selectedHotelId}`, {
+      cache: "no-store",
+      signal: controller.signal,
+    })
+      .then(async (response) => {
+        if (!response.ok)
+          throw new Error(`Couldn't load hotel enquiries (${response.status})`);
+        return (await response.json()) as EnquirySummary[];
+      })
+      .then((data) => {
+        if (!controller.signal.aborted)
+          setScopedResult({
+            orgId: activeOrgId,
+            hotelId: selectedHotelId,
+            enquiries: data,
+          });
+      })
+      .catch((error: unknown) => {
+        if (!controller.signal.aborted)
+          setScopedError(
+            error instanceof Error ? error.message : "Couldn't load enquiries",
+          );
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setScopedLoading(false);
+      });
+    return () => controller.abort();
+  }, [activeOrgId, organizationLoaded, selectedHotelId, enquiries]);
+
+  const activeEnquiries =
+    selectedHotelId === null
+      ? enquiries
+      : scopedResult?.orgId === activeOrgId &&
+          scopedResult.hotelId === selectedHotelId
+        ? scopedResult.enquiries
+        : [];
+
+  const total = activeEnquiries.length;
+  const pending = activeEnquiries.filter(
+    (e) => e.status === "needs_review",
+  ).length;
+  const approved = activeEnquiries.filter(
+    (e) => e.status === "approved",
+  ).length;
   const approvalRate = total ? Math.round((approved / total) * 100) : 0;
 
   const filtered = useMemo(() => {
     const needle = query.trim().toLowerCase();
-    return enquiries.filter((e) => {
+    return activeEnquiries.filter((e) => {
       const byStatus = filter === "all" || e.status === filter;
       const byText =
         !needle || `${e.id} ${excerpt(e)}`.toLowerCase().includes(needle);
       return byStatus && byText;
     });
-  }, [enquiries, filter, query]);
+  }, [activeEnquiries, filter, query]);
 
   // Paginate the shared inbox list after status and search filters are applied.
   const totalPages = Math.max(
@@ -249,7 +354,8 @@ export default function EnquiriesDashboard({
   const lastShown = Math.min(firstIndex + ENQUIRIES_PER_PAGE, filtered.length);
 
   function openNewEnquiry() {
-    setNewHotelId(null);
+    // Make a new enquiry in the currently selected property by default.
+    setNewHotelId(selectedHotelId);
     setNewDate(todayLocalDate());
     setCreateError("");
     setShowNew(true);
@@ -613,7 +719,32 @@ export default function EnquiriesDashboard({
                   : "Review AI-extracted requests and keep the inbox moving."}
               </p>
             </div>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <label className="flex items-center gap-2 text-sm font-semibold text-slate-700">
+                <span>Hotel</span>
+                <select
+                  aria-label="Filter enquiries by hotel"
+                  value={selectedHotelId ?? "all"}
+                  disabled={hotelsLoading}
+                  onChange={(event) => {
+                    const hotelId =
+                      event.target.value === "all"
+                        ? null
+                        : Number(event.target.value);
+                    setSelectedHotelId(hotelId);
+                    setSelectedId(null);
+                    setPage(1);
+                  }}
+                  className="h-11 max-w-[220px] rounded-xl border border-slate-200 bg-white px-3 text-sm text-slate-700"
+                >
+                  <option value="all">All hotels</option>
+                  {hotels.map((hotel) => (
+                    <option key={hotel.id} value={hotel.id}>
+                      {hotel.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
               <button
                 onClick={() => router.refresh()}
                 className="inline-flex h-11 items-center justify-center gap-2 rounded-xl border border-slate-200 bg-white px-4 text-sm font-semibold text-slate-700 shadow-sm transition hover:bg-slate-50"
@@ -630,6 +761,22 @@ export default function EnquiriesDashboard({
               </button>
             </div>
           </div>
+
+          {hotelsError && (
+            <p role="alert" className="text-sm text-red-700">
+              {hotelsError}
+            </p>
+          )}
+          {scopedError && (
+            <p role="alert" className="text-sm text-red-700">
+              {scopedError}
+            </p>
+          )}
+          {selectedHotelId !== null && scopedLoading && (
+            <p role="status" className="text-sm text-slate-500">
+              Loading hotel enquiries…
+            </p>
+          )}
 
           {view === "overview" && (
             <>
@@ -849,7 +996,7 @@ export default function EnquiriesDashboard({
                   ))}
                 </tbody>
               </table>
-              {rows.length === 0 && (
+              {rows.length === 0 && !scopedLoading && !scopedError && (
                 <div className="flex flex-col items-center gap-2 px-6 py-16 text-center">
                   <Inbox size={30} className="text-slate-300" />
                   <p className="mt-2 text-sm font-bold text-slate-700">
