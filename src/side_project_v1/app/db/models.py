@@ -121,3 +121,56 @@ class HotelStaffAccess(Base):
             name="uq_hotel_staff_access",
         ),
     )
+
+
+class GmailConnection(Base):
+    __tablename__ = "gmail_connections"
+
+    __table_args__ = (
+        UniqueConstraint("hotel_id", name="uq_gmail_connections_hotel_id"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+
+    hotel_id: Mapped[int] = mapped_column(
+        ForeignKey("hotels.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+
+    gmail_address: Mapped[str] = mapped_column(
+        String(255),
+        nullable=False,
+    )
+
+    encrypted_refresh_token: Mapped[str] = mapped_column(
+        Text,
+        nullable=False,
+    )
+
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        nullable=False,
+    )
+
+
+class GmailOAuthState(Base):
+    __tablename__ = "gmail_oauth_states"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+
+    state_hash: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
+
+    hotel_id: Mapped[int] = mapped_column(
+        ForeignKey("hotels.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+
+    clerk_org_id: Mapped[str] = mapped_column(String(255), nullable=False)
+
+    clerk_user_id: Mapped[str] = mapped_column(String(255), nullable=False)
+
+    expires_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+    )

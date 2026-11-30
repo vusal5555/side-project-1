@@ -1,9 +1,13 @@
+import hashlib
 import os
-from datetime import date
+import secrets
+from datetime import UTC, date, datetime, timedelta
+from urllib.parse import urlencode
 
 from clerk_backend_api import Clerk
 from fastapi import Depends, FastAPI, HTTPException, Query, Response
 from fastapi.encoders import jsonable_encoder
+from fastapi.responses import RedirectResponse
 from langchain_core.exceptions import OutputParserException
 from openai import APIConnectionError, InternalServerError, RateLimitError
 from pydantic import (
@@ -27,6 +31,7 @@ from side_project_v1.app.auth import (
 )
 from side_project_v1.app.db.models import (
     Enquiry,
+    GmailOAuthState,
     Hotel,
     HotelStaffAccess,
     Reservation,
@@ -658,3 +663,107 @@ def create_hotels_bulk(
     except Exception:
         session.rollback()
         raise
+
+
+@app.get("/api/v1/hotels/{hotel_id}/gmail/connect")
+def connect_gmail(
+    hotel_id: int,
+    session: Session = Depends(get_db),
+    org_id: str = Depends(require_org_admin),
+    user: OrganizationUser = Depends(require_organization_user),
+):
+    # 1. Verify organization
+    if user.org_id != org_id:
+        raise HTTPException(status_code=403, detail="Organization mismatch")
+
+    # 2. Verify hotel ownership
+    hotel = session.scalar(
+        select(Hotel).where(
+            Hotel.id == hotel_id,
+            Hotel.clerk_organization_id == org_id,
+        )
+    )
+
+    if hotel is None:
+        raise HTTPException(status_code=404, detail="Hotel not found")
+
+    # 3. Generate secure OAuth state
+    state = secrets.token_urlsafe(32)
+
+    # 4. Build Google authorization URL
+    params = {
+        "client_id": os.environ["GOOGLE_CLIENT_ID"],
+        "redirect_uri": os.environ["GOOGLE_REDIRECT_URI"],
+        "response_type": "code",
+        "scope": "https://www.googleapis.com/auth/gmail.readonly",
+        "access_type": "offline",
+        "prompt": "consent",
+        "state": state,
+    }
+
+    authorization_url = "https://accounts.google.com/o/oauth2/v2/auth?" + urlencode(
+        params
+    )
+
+    # 5. Hash state before storing
+    state_hash = hashlib.sha256(state.encode()).hexdigest()
+
+    # 6. Save OAuth state in PostgreSQL
+    oauth_state = GmailOAuthState(
+        state_hash=state_hash,
+        hotel_id=hotel_id,
+        clerk_org_id=org_id,
+        clerk_user_id=user.user_id,
+        expires_at=datetime.now(UTC) + timedelta(minutes=10),
+    )
+
+    session.add(oauth_state)
+    session.commit()
+
+    # 7. Redirect administrator to Google
+    return RedirectResponse(url=authorization_url)
+
+
+@app.get("/api/v1/auth/google/callback")
+def google_callback(
+    code: str | None = None,
+    state: str | None = None,
+    error: str | None = None,
+    session: Session = Depends(get_db),
+):
+    if error:
+        raise HTTPException(
+            status_code=400,
+            detail="Google authorization failed",
+        )
+
+    if not code or not state:
+        raise HTTPException(
+            status_code=400,
+            detail="Missing authorization code or state",
+        )
+
+    state_hash = hashlib.sha256(state.encode()).hexdigest()
+
+    oauth_state = session.execute(
+        delete(GmailOAuthState)
+        .where(GmailOAuthState.state_hash == state_hash)
+        .returning(GmailOAuthState)
+    ).scalar_one_or_none()
+
+    if oauth_state is None:
+        raise HTTPException(status_code=400, detail="Invalid state")
+
+    if oauth_state.expires_at <= datetime.now(UTC):
+        session.commit()
+        raise HTTPException(
+            status_code=400,
+            detail="OAuth state expired",
+        )
+
+    session.commit()
+
+    return {
+        "message": "OAuth state validated successfully",
+        "hotel_id": oauth_state.hotel_id,
+    }
