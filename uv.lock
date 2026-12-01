@@ -1553,9 +1553,11 @@ source = { editable = "." }
 dependencies = [
     { name = "alembic" },
     { name = "clerk-backend-api" },
+    { name = "cryptography" },
     { name = "fastapi", extra = ["standard"] },
     { name = "google-api-python-client" },
     { name = "google-auth-oauthlib" },
+    { name = "httpx" },
     { name = "langchain" },
     { name = "langchain-openai" },
     { name = "munkres" },
@@ -1574,9 +1576,11 @@ dev = [
 requires-dist = [
     { name = "alembic", specifier = ">=1.20.1" },
     { name = "clerk-backend-api", specifier = ">=7.1.1" },
+    { name = "cryptography", specifier = ">=50.0.2" },
     { name = "fastapi", extras = ["standard"], specifier = ">=0.165.0" },
     { name = "google-api-python-client", specifier = ">=2.202.0" },
     { name = "google-auth-oauthlib", specifier = ">=1.5.0" },
+    { name = "httpx", specifier = ">=0.28.1" },
     { name = "langchain", specifier = ">=1.5.2" },
     { name = "langchain-openai", specifier = ">=1.8.5" },
     { name = "munkres", specifier = ">=3.0.0" },

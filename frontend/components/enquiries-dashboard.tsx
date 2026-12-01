@@ -28,9 +28,10 @@ import {
 } from "lucide-react";
 import { useMemo, useState, useEffect, useRef, type ChangeEvent } from "react";
 import { useRouter } from "next/navigation";
-import { UserButton, useOrganization } from "@clerk/nextjs";
+import { UserButton, useOrganization, useAuth } from "@clerk/nextjs";
 import HotelOrganizationSwitcher from "@/components/hotel-organization-switcher";
 import HotelPicker from "@/components/hotel-picker";
+import ConnectGmailButton from "@/components/connect-gmail-button";
 
 export type EnquirySummary = {
   id: number;
@@ -179,12 +180,15 @@ export default function EnquiriesDashboard({
   enquiries: EnquirySummary[];
 }) {
   const router = useRouter();
+  const { orgRole } = useAuth();
+  const isAdmin = orgRole === "org:admin";
   const [view, setView] = useState<View>("overview");
   const [filter, setFilter] = useState<Filter>("all");
   const [query, setQuery] = useState("");
   const [page, setPage] = useState(1);
   // Active property filter for both Overview and the shared inbox.
   const [selectedHotelId, setSelectedHotelId] = useState<number | null>(null);
+  const hotelSelectRef = useRef<HTMLSelectElement>(null);
   const [hotels, setHotels] = useState<HotelOption[]>([]);
   const [hotelsLoading, setHotelsLoading] = useState(true);
   const [hotelsError, setHotelsError] = useState("");
@@ -724,6 +728,7 @@ export default function EnquiriesDashboard({
                 <span>Hotel</span>
                 <select
                   aria-label="Filter enquiries by hotel"
+                  ref={hotelSelectRef}
                   value={selectedHotelId ?? "all"}
                   disabled={hotelsLoading}
                   onChange={(event) => {
@@ -745,6 +750,12 @@ export default function EnquiriesDashboard({
                   ))}
                 </select>
               </label>
+              {isAdmin && (
+                <ConnectGmailButton
+                  hotelId={selectedHotelId}
+                  onChooseHotel={() => hotelSelectRef.current?.focus()}
+                />
+              )}
               <button
                 onClick={() => router.refresh()}
                 className="inline-flex h-11 items-center justify-center gap-2 rounded-xl border border-slate-200 bg-white px-4 text-sm font-semibold text-slate-700 shadow-sm transition hover:bg-slate-50"

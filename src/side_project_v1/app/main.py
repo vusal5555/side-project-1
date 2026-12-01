@@ -4,10 +4,12 @@ import secrets
 from datetime import UTC, date, datetime, timedelta
 from urllib.parse import urlencode
 
+import httpx
 from clerk_backend_api import Clerk
-from fastapi import Depends, FastAPI, HTTPException, Query, Response
+from cryptography.fernet import Fernet
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.encoders import jsonable_encoder
-from fastapi.responses import RedirectResponse
+from fastapi.responses import JSONResponse, RedirectResponse
 from langchain_core.exceptions import OutputParserException
 from openai import APIConnectionError, InternalServerError, RateLimitError
 from pydantic import (
@@ -31,6 +33,7 @@ from side_project_v1.app.auth import (
 )
 from side_project_v1.app.db.models import (
     Enquiry,
+    GmailConnection,
     GmailOAuthState,
     Hotel,
     HotelStaffAccess,
@@ -721,16 +724,73 @@ def connect_gmail(
     session.commit()
 
     # 7. Redirect administrator to Google
-    return RedirectResponse(url=authorization_url)
+
+    response = RedirectResponse(url=authorization_url)
+
+    response.set_cookie(
+        key="gmail_oauth_state",
+        value=state,
+        httponly=True,
+        secure=True,
+        samesite="lax",
+        max_age=600,
+        path="/api/v1/auth/google/callback",
+    )
+    print("GOOGLE_REDIRECT_URI:", os.environ["GOOGLE_REDIRECT_URI"])
+    return response
+
+
+def exchange_google_code(code: str) -> dict:
+    token_data = {
+        "code": code,
+        "client_id": os.environ["GOOGLE_CLIENT_ID"],
+        "client_secret": os.environ["GOOGLE_CLIENT_SECRET"],
+        "redirect_uri": os.environ["GOOGLE_REDIRECT_URI"],
+        "grant_type": "authorization_code",
+    }
+
+    with httpx.Client(timeout=10.0) as client:
+        response = client.post(
+            "https://oauth2.googleapis.com/token",
+            data=token_data,
+        )
+        response.raise_for_status()
+
+    return response.json()
+
+
+def get_gmail_address(access_token: str) -> str:
+    headers = {"Authorization": f"Bearer {access_token}"}
+
+    with httpx.Client(timeout=10.0) as client:
+        response = client.get(
+            "https://gmail.googleapis.com/gmail/v1/users/me/profile",
+            headers=headers,
+        )
+        response.raise_for_status()
+
+    profile = response.json()
+
+    return profile["emailAddress"]
+
+
+def encrypt_refresh_token(refresh_token: str) -> str:
+    key = os.environ["GMAIL_TOKEN_ENCRYPTION_KEY"]
+
+    fernet = Fernet(key.encode())
+    encrypted = fernet.encrypt(refresh_token.encode())
+    return encrypted.decode()
 
 
 @app.get("/api/v1/auth/google/callback")
 def google_callback(
+    request: Request,
     code: str | None = None,
     state: str | None = None,
     error: str | None = None,
     session: Session = Depends(get_db),
 ):
+    # 1. Check Google's response
     if error:
         raise HTTPException(
             status_code=400,
@@ -743,8 +803,21 @@ def google_callback(
             detail="Missing authorization code or state",
         )
 
+    # 2. Verify the browser's OAuth state
+    browser_state = request.cookies.get("gmail_oauth_state")
+
+    if not browser_state or not secrets.compare_digest(
+        state.encode(), browser_state.encode()
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="OAuth browser state mismatch",
+        )
+
+    # 3. Hash the returned state
     state_hash = hashlib.sha256(state.encode()).hexdigest()
 
+    # 4. Find and consume the OAuth state
     oauth_state = session.execute(
         delete(GmailOAuthState)
         .where(GmailOAuthState.state_hash == state_hash)
@@ -752,18 +825,145 @@ def google_callback(
     ).scalar_one_or_none()
 
     if oauth_state is None:
-        raise HTTPException(status_code=400, detail="Invalid state")
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid OAuth state",
+        )
 
-    if oauth_state.expires_at <= datetime.now(UTC):
-        session.commit()
+    # 5. Save details before committing deletion
+    hotel_id = oauth_state.hotel_id
+    org_id = oauth_state.clerk_org_id
+    admin_user_id = oauth_state.clerk_user_id
+    expires_at = oauth_state.expires_at
+
+    session.commit()
+
+    if expires_at <= datetime.now(UTC):
         raise HTTPException(
             status_code=400,
             detail="OAuth state expired",
         )
 
-    session.commit()
+    # 6. Verify the hotel still belongs to the organization
+    hotel = session.scalar(
+        select(Hotel).where(
+            Hotel.id == hotel_id,
+            Hotel.clerk_organization_id == org_id,
+        )
+    )
 
-    return {
-        "message": "OAuth state validated successfully",
-        "hotel_id": oauth_state.hotel_id,
-    }
+    if hotel is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Hotel not found",
+        )
+
+    # 7. Verify the administrator still has permission
+    try:
+        with Clerk(bearer_auth=os.environ["CLERK_SECRET_KEY"]) as clerk:
+            memberships = clerk.organization_memberships.list(
+                organization_id=org_id,
+                user_id=[admin_user_id],
+                limit=1,
+            )
+    except Exception as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Could not verify administrator permissions",
+        ) from exc
+
+    is_admin = any(
+        member.public_user_data is not None
+        and member.public_user_data.user_id == admin_user_id
+        and member.role == "org:admin"
+        for member in memberships.data
+    )
+
+    if not is_admin:
+        raise HTTPException(
+            status_code=403,
+            detail="Administrator permission required",
+        )
+
+    # 8. Prevent duplicate Gmail connections
+    existing_connection = session.scalar(
+        select(GmailConnection).where(GmailConnection.hotel_id == hotel_id)
+    )
+
+    if existing_connection is not None:
+        raise HTTPException(
+            status_code=409,
+            detail="Hotel already has a Gmail connection",
+        )
+
+    # 9. Exchange authorization code for tokens
+    try:
+        tokens = exchange_google_code(code)
+    except (httpx.HTTPError, ValueError) as exc:
+        raise HTTPException(
+            status_code=502,
+            detail="Google token exchange failed",
+        ) from exc
+
+    access_token = tokens.get("access_token")
+    refresh_token = tokens.get("refresh_token")
+
+    if not access_token:
+        raise HTTPException(
+            status_code=502,
+            detail="Google did not provide an access token",
+        )
+
+    if not refresh_token:
+        raise HTTPException(
+            status_code=400,
+            detail="Google did not provide a refresh token",
+        )
+
+    # 10. Retrieve connected Gmail address
+    try:
+        gmail_address = get_gmail_address(access_token)
+    except (httpx.HTTPError, KeyError, ValueError) as exc:
+        raise HTTPException(
+            status_code=502,
+            detail="Could not retrieve Gmail account",
+        ) from exc
+
+    # 11. Encrypt the refresh token
+    encrypted_refresh_token = encrypt_refresh_token(refresh_token)
+
+    # 12. Create Gmail connection
+    connection = GmailConnection(
+        hotel_id=hotel_id,
+        gmail_address=gmail_address,
+        encrypted_refresh_token=encrypted_refresh_token,
+    )
+
+    session.add(connection)
+
+    try:
+        session.commit()
+    except IntegrityError as exc:
+        session.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail="Gmail connection already exists",
+        ) from exc
+
+    # 13. Return success and clear the OAuth cookie
+    response = JSONResponse(
+        content={
+            "message": "Gmail connected successfully",
+            "hotel_id": hotel_id,
+            "gmail_address": gmail_address,
+        }
+    )
+
+    response.delete_cookie(
+        key="gmail_oauth_state",
+        path="/api/v1/auth/google/callback",
+        secure=True,
+        samesite="lax",
+    )
+
+    return response
