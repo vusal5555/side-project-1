@@ -186,6 +186,7 @@ export default function EnquiriesDashboard({
   const [filter, setFilter] = useState<Filter>("all");
   const [query, setQuery] = useState("");
   const [page, setPage] = useState(1);
+  const [gmailConnectedNotice, setGmailConnectedNotice] = useState(false);
   // Active property filter for both Overview and the shared inbox.
   const [selectedHotelId, setSelectedHotelId] = useState<number | null>(null);
   const hotelSelectRef = useRef<HTMLSelectElement>(null);
@@ -221,6 +222,28 @@ export default function EnquiriesDashboard({
   const { organization, isLoaded: organizationLoaded } = useOrganization();
   const activeOrgId = organization?.id ?? null;
   const previousOrgId = useRef<string | null | undefined>(undefined);
+
+  // The OAuth callback redirects here with ?gmail=connected after success.
+  // Consume the parameter once so refreshing the page does not show the toast again.
+  useEffect(() => {
+    const url = new URL(window.location.href);
+    if (url.searchParams.get("gmail") !== "connected") return;
+
+    setGmailConnectedNotice(true);
+    url.searchParams.delete("gmail");
+    window.history.replaceState(
+      window.history.state,
+      "",
+      `${url.pathname}${url.search}${url.hash}`,
+    );
+  }, []);
+
+  // Separate effect keeps the dismissal timer correct under React Strict Mode.
+  useEffect(() => {
+    if (!gmailConnectedNotice) return;
+    const timer = window.setTimeout(() => setGmailConnectedNotice(false), 5000);
+    return () => window.clearTimeout(timer);
+  }, [gmailConnectedNotice]);
 
   useEffect(() => {
     if (!organizationLoaded) return;
@@ -658,6 +681,34 @@ export default function EnquiriesDashboard({
 
   return (
     <div className="min-h-screen bg-[#f5f7fb] text-slate-900">
+      {gmailConnectedNotice && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed right-4 top-4 z-[90] flex max-w-[calc(100vw-2rem)] items-start gap-3 rounded-2xl border border-emerald-200 bg-white px-4 py-3 shadow-xl sm:right-6 sm:top-6"
+        >
+          <CheckCircle2
+            className="mt-0.5 shrink-0 text-emerald-600"
+            size={21}
+          />
+          <div className="min-w-0">
+            <p className="text-sm font-bold text-slate-900">
+              Gmail connected successfully!
+            </p>
+            <p className="mt-1 text-xs text-slate-600">
+              Your Gmail account is now linked to your hotel.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => setGmailConnectedNotice(false)}
+            aria-label="Dismiss Gmail connection notification"
+            className="-mr-1 -mt-1 rounded-lg p-1 text-slate-400 transition hover:bg-slate-100 hover:text-slate-700"
+          >
+            <X size={16} />
+          </button>
+        </div>
+      )}
       <aside className="fixed inset-y-0 left-0 z-20 hidden w-[250px] lg:block">
         {sidebar}
       </aside>

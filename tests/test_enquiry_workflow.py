@@ -23,15 +23,19 @@ from side_project_v1.app.schemas.reservation import RoomBooking, RoomPeriod
 @pytest.fixture(scope="session")
 def test_engine():
     url = os.environ.get("TEST_DATABASE_URL")
+
     if not url:
         pytest.fail("Set TEST_DATABASE_URL to your separate PostgreSQL test database.")
+
     if make_url(url).database != "hotel_inquiry_test":
         pytest.fail("TEST_DATABASE_URL must point to 'hotel_inquiry_test'.")
 
     engine = create_engine(url)
-    Base.metadata.create_all(engine)
+
+    Base.metadata.create_all(bind=engine)
+
     yield engine
-    Base.metadata.drop_all(engine)
+
     engine.dispose()
 
 
