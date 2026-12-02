@@ -12,6 +12,13 @@ class Base(DeclarativeBase):
 
 class Enquiry(Base):
     __tablename__ = "enquiries"
+    __table_args__ = (
+        UniqueConstraint(
+            "hotel_id",
+            "gmail_message_id",
+            name="uq_enquiry_hotel_gmail_message",
+        ),
+    )
 
     id: Mapped[int] = mapped_column(primary_key=True)
     hotel_id: Mapped[int | None] = mapped_column(
@@ -19,6 +26,12 @@ class Enquiry(Base):
         nullable=True,
         index=True,
     )
+
+    gmail_message_id: Mapped[str | None] = mapped_column(
+        String(255),
+        nullable=True,
+    )
+
     email_content: Mapped[str] = mapped_column(Text)
     email_date: Mapped[date] = mapped_column(Date)
 

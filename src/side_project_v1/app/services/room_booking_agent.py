@@ -12,6 +12,8 @@ load_dotenv()
 USER_MESSAGE = """
 Email date: {email_date}
 
+Email subject: {subject}
+
 Email:
 {email}
 """
@@ -24,7 +26,11 @@ structured_llm = llm.with_structured_output(
 )
 
 
-def extract_room_bookings(email: str, email_date: str) -> RoomBooking:
+def extract_room_bookings(
+    email: str, email_date: str, subject: str | None = None
+) -> RoomBooking:
+
+    subject = subject or ""
 
     response = structured_llm.invoke(
         [
@@ -32,7 +38,12 @@ def extract_room_bookings(email: str, email_date: str) -> RoomBooking:
                 "system",
                 SYSTEM_PROMPT,
             ),
-            ("human", USER_MESSAGE.format(email_date=email_date, email=email)),
+            (
+                "human",
+                USER_MESSAGE.format(
+                    email_date=email_date, email=email, subject=subject
+                ),
+            ),
         ]
     )
 

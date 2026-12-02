@@ -66,5 +66,5 @@ export async function GET(request: NextRequest) {
     maxAge: 0,
   });
 
-  return nextResponse;
+  return NextResponse.redirect(new URL("/?gmail=connected", request.url));
 }
