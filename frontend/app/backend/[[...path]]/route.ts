@@ -2,7 +2,7 @@ import { auth } from "@clerk/nextjs/server";
 import { NextRequest, NextResponse } from "next/server";
 
 type Context = {
-  params: Promise<{ path: string[] }>;
+  params: Promise<{ path?: string[] }>;
 };
 
 const BASE_URL = process.env.FASTAPI_URL ?? "http://127.0.0.1:8000";
@@ -14,10 +14,10 @@ async function handler(request: NextRequest, { params }: Context) {
     return NextResponse.json({ detail: "Sign in required" }, { status: 401 });
   }
 
-  const { path } = await params;
+  const { path = [] } = await params;
 
   if (
-    !path.length ||
+    !path?.length ||
     ![
       "enquiries",
       "reservations",

@@ -866,16 +866,17 @@ def test_gmail_disconnect_keeps_connection_if_revocation_fails(scenario, monkeyp
 
 
 def test_worker_skips_hotel_after_gmail_disconnect(scenario, monkeypatch):
+    import importlib.util
     from contextlib import contextmanager
+    from pathlib import Path
 
     from cryptography.fernet import Fernet
     from sqlalchemy import select
 
-    import importlib.util
-    from pathlib import Path
-
     worker_path = Path(__file__).resolve().parents[1] / "scripts" / "gmail_worker.py"
-    spec = importlib.util.spec_from_file_location("gmail_worker_under_test", worker_path)
+    spec = importlib.util.spec_from_file_location(
+        "gmail_worker_under_test", worker_path
+    )
     gmail_worker = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(gmail_worker)
     from side_project_v1.app.db.models import GmailConnection
@@ -960,3 +961,96 @@ def test_worker_skips_hotel_after_gmail_disconnect(scenario, monkeypatch):
 
     # Hotel must not be processed again
     assert processed_hotels.count(hotel_id) == 1
+
+
+def test_worker_skips_disconnect_between_selection_and_processing(
+    scenario, monkeypatch
+):
+    import importlib.util
+    from contextlib import contextmanager
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from cryptography.fernet import Fernet
+
+    from side_project_v1.app.db.models import GmailConnection
+
+    db = scenario["db"]
+    client = scenario["client"]
+    hotel_id = scenario["hotels"]["a1"]
+
+    # Create a test Gmail connection
+    key = Fernet.generate_key()
+    monkeypatch.setenv(
+        "GMAIL_TOKEN_ENCRYPTION_KEY",
+        key.decode(),
+    )
+
+    db.add(
+        GmailConnection(
+            hotel_id=hotel_id,
+            gmail_address="race-test@gmail.com",
+            encrypted_refresh_token=Fernet(key).encrypt(b"test-refresh-token").decode(),
+        )
+    )
+    db.flush()
+
+    # Load the existing worker
+    worker_path = Path(__file__).resolve().parents[1] / "scripts" / "gmail_worker.py"
+
+    spec = importlib.util.spec_from_file_location(
+        "gmail_worker_race_test",
+        worker_path,
+    )
+    assert spec is not None and spec.loader is not None
+
+    worker = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(worker)
+
+    test_engine = object()
+    monkeypatch.setattr(worker, "engine", test_engine)
+
+    revoked = []
+
+    def fake_revoke(token):
+        revoked.append(token)
+
+    monkeypatch.setattr(
+        main_module,
+        "revoke_google_refresh_token",
+        fake_revoke,
+    )
+
+    session_calls = []
+
+    @contextmanager
+    def fake_session(engine):
+        assert engine is test_engine
+        session_calls.append(1)
+
+        if len(session_calls) == 1:
+            # Worker discovers this connected hotel
+            yield SimpleNamespace(
+                scalars=lambda query: SimpleNamespace(all=lambda: [hotel_id])
+            )
+        else:
+            # Admin disconnects before processing starts
+            response = client.delete(f"/api/v1/hotels/{hotel_id}/gmail")
+            assert response.status_code == 200, response.text
+            yield db
+
+    monkeypatch.setattr(worker, "Session", fake_session)
+
+    def unexpected_processing(**kwargs):
+        pytest.fail("Disconnected hotel was processed")
+
+    monkeypatch.setattr(
+        worker,
+        "process_gmail_inbox",
+        unexpected_processing,
+    )
+
+    worker.run_gmail_worker()
+
+    assert len(session_calls) == 2
+    assert revoked == ["test-refresh-token"]

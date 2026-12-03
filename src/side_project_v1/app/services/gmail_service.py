@@ -90,13 +90,13 @@ def fetch_gmail_messages(
 
     while True:
         params = {
-            "maxResults": 2,
+            "maxResults": 100,
             "q": f"in:inbox after:{cutoff}",
         }
         if page_token:
             params["pageToken"] = page_token
 
-        # 3. Request the latest 10 inbox messages
+        # 3. Request this page of message IDs (100 per request)
         with httpx.Client(timeout=10.0) as client:
             response = client.get(
                 "https://gmail.googleapis.com/gmail/v1/users/me/messages",
@@ -304,6 +304,12 @@ def process_gmail_enquiry(
             "reason": "Already processing, processed, or retry not due",
         }
 
+    # Pin the Gmail connection used by this attempt. A new connection to the
+    # same hotel must not let an old email be saved after disconnect/reconnect.
+    connection_id = session.scalar(
+        select(GmailConnection.id).where(GmailConnection.hotel_id == hotel_id)
+    )
+
     # 4. Fetch, extract, and save the email
     try:
         email = get_gmail_message(
@@ -317,6 +323,50 @@ def process_gmail_enquiry(
             email_date=email["email_date"],
             subject=email["subject"],
         )
+
+        # Serialize final save against another worker reclaiming an expired
+        # lease. A stale worker must not save after losing the claim.
+        current_claim = session.scalar(
+            select(GmailProcessedMessage.id)
+            .where(
+                GmailProcessedMessage.hotel_id == hotel_id,
+                GmailProcessedMessage.gmail_message_id == message_id,
+                GmailProcessedMessage.status == "processing",
+                GmailProcessedMessage.attempt_count == attempt,
+            )
+            .with_for_update()
+        )
+        if current_claim is None:
+            session.rollback()
+            return {"status": "skipped", "reason": "Processing lease taken over"}
+
+        # Lock the original connection through save_enquiry's transaction.
+        # If disconnect already deleted it, do not save a new enquiry.
+        active_connection = session.scalar(
+            select(GmailConnection.id)
+            .where(
+                GmailConnection.hotel_id == hotel_id,
+                GmailConnection.id == connection_id,
+            )
+            .with_for_update()
+        )
+        if active_connection is None:
+            session.execute(
+                update(GmailProcessedMessage)
+                .where(
+                    GmailProcessedMessage.hotel_id == hotel_id,
+                    GmailProcessedMessage.gmail_message_id == message_id,
+                    GmailProcessedMessage.status == "processing",
+                    GmailProcessedMessage.attempt_count == attempt,
+                )
+                .values(
+                    status="ignored",
+                    next_retry_at=None,
+                    lease_expires_at=None,
+                )
+            )
+            session.commit()
+            return {"status": "skipped", "reason": "Gmail disconnected"}
 
         enquiry = save_enquiry(
             session,
@@ -422,7 +472,7 @@ def process_gmail_inbox(
     # 1. Fetch Gmail message IDs
     messages = fetch_gmail_messages(session, hotel_id)
 
-    # 2. Find emails already saved as enquiries
+    # 2. Find enquiries already saved for this hotel.
     saved_ids = set(
         session.scalars(
             select(Enquiry.gmail_message_id).where(
@@ -432,55 +482,66 @@ def process_gmail_inbox(
         ).all()
     )
 
-    # 3. Find messages already marked as processed
-    processed_ids = set(
-        session.scalars(
-            select(GmailProcessedMessage.gmail_message_id).where(
-                GmailProcessedMessage.hotel_id == hotel_id,
-                GmailProcessedMessage.status == "processed",
+    # 3. Read retry/lease state so skipped messages do not consume the batch.
+    #    Otherwise, 10 exhausted failures at the start of the Gmail listing
+    #    could permanently starve every later email.
+    tracking = {
+        record.gmail_message_id: record
+        for record in session.scalars(
+            select(GmailProcessedMessage).where(
+                GmailProcessedMessage.hotel_id == hotel_id
             )
         ).all()
-    )
+    }
 
-    # 4. Keep only messages that still need processing
-    skip_ids = saved_ids | processed_ids
-    message_ids = []
+    now = datetime.now(UTC)
+    max_attempts = 4  # Match process_gmail_enquiry's retry budget.
+    eligible_ids = []
     seen_ids = set()
 
     for message in messages:
         message_id = message.get("id")
-
-        if not message_id:
+        if not message_id or message_id in saved_ids or message_id in seen_ids:
             continue
-
-        if message_id in skip_ids or message_id in seen_ids:
-            continue
-
         seen_ids.add(message_id)
-        message_ids.append(message_id)
 
-    # 5. Process eligible messages independently
+        record = tracking.get(message_id)
+        if record is not None:
+            if record.status in ("processed", "ignored"):
+                continue
+            if record.attempt_count >= max_attempts:
+                continue
+            if record.status == "processing":
+                if record.lease_expires_at is None or record.lease_expires_at > now:
+                    continue
+            elif record.status in ("pending", "failed"):
+                if record.next_retry_at is not None and record.next_retry_at > now:
+                    continue
+            else:
+                continue
+
+        eligible_ids.append(message_id)
+        if len(eligible_ids) >= max_messages:
+            break
+
+    # 4. Process eligible messages independently.
+    # Concurrent workers still rely on process_gmail_enquiry's atomic claim.
     results = []
-
-    for message_id in message_ids[:max_messages]:
+    for message_id in eligible_ids:
         try:
             result = process_gmail_enquiry(
                 session=session,
                 hotel_id=hotel_id,
                 message_id=message_id,
             )
-
             results.append(result)
-
         except Exception as exc:
             session.rollback()
-
             logger.exception(
                 "Gmail processing failed for hotel %s, message %s",
                 hotel_id,
                 message_id,
             )
-
             results.append(
                 {
                     "status": "failed",

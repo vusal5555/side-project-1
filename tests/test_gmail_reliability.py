@@ -11,7 +11,12 @@ def test_failed_gmail_message_is_marked_failed(monkeypatch):
     # First lookup: no existing enquiry
     # Second lookup: processing claim succeeds (attempt 1)
     # Third lookup: no enquiry saved after failure
-    session.scalar.side_effect = [None, 1, None]
+    session.scalar.side_effect = [
+        None,  # Existing enquiry
+        1,  # Processing attempt
+        1,  # Gmail connection ID
+        None,  # Existing enquiry after failure
+    ]
 
     # Simulate a Gmail API failure
     def fake_get_gmail_message(session, hotel_id, message_id):
@@ -74,7 +79,12 @@ def test_gmail_retry_schedule(
 
     # No existing enquiry, claim succeeds,
     # no enquiry created after failure.
-    session.scalar.side_effect = [None, attempt, None]
+    session.scalar.side_effect = [
+        None,  # No existing enquiry
+        attempt,  # Successfully claimed processing attempt
+        1,  # Gmail connection ID (new query)
+        None,  # No enquiry saved by another worker
+    ]
 
     def fake_get_gmail_message(session, hotel_id, message_id):
         raise RuntimeError("Simulated Gmail failure")
