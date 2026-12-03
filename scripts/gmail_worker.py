@@ -1,5 +1,4 @@
 import logging
-import time
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -22,7 +21,6 @@ BATCH_SIZE = 10
 
 
 def run_gmail_worker():
-
     # 1. Find hotels with connected Gmail accounts
     with Session(engine) as session:
         hotel_ids = session.scalars(select(GmailConnection.hotel_id).distinct()).all()
@@ -31,6 +29,21 @@ def run_gmail_worker():
     for hotel_id in hotel_ids:
         with Session(engine) as session:
             try:
+                # Recheck in case Gmail was disconnected
+                # after the hotel list was fetched
+                connection_exists = session.scalar(
+                    select(GmailConnection.id).where(
+                        GmailConnection.hotel_id == hotel_id
+                    )
+                )
+
+                if connection_exists is None:
+                    logger.info(
+                        "Skipping disconnected hotel %s",
+                        hotel_id,
+                    )
+                    continue
+
                 results = process_gmail_inbox(
                     session=session,
                     hotel_id=hotel_id,
@@ -45,21 +58,7 @@ def run_gmail_worker():
 
             except Exception:
                 session.rollback()
-
                 logger.exception(
                     "Gmail processing failed for hotel %s",
                     hotel_id,
                 )
-
-
-if __name__ == "__main__":
-    logger.info("Gmail worker started")
-
-    while True:
-        try:
-            run_gmail_worker()
-
-        except Exception:
-            logger.exception("Worker cycle failed")
-
-        time.sleep(POLL_INTERVAL)

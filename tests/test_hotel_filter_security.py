@@ -5,8 +5,10 @@ extraction are deterministic test doubles. This does NOT test JWT signatures.
 All database changes roll back after each test; require hotel_inquiry_test.
 """
 
+import importlib.util
 import os
 from datetime import date
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -27,6 +29,12 @@ from side_project_v1.app.db.models import (
 )
 from side_project_v1.app.db.session import get_db
 from side_project_v1.app.schemas.reservation import RoomBooking, RoomPeriod
+
+worker_path = Path(__file__).resolve().parents[1] / "scripts" / "gmail_worker.py"
+
+spec = importlib.util.spec_from_file_location("gmail_worker_under_test", worker_path)
+gmail_worker = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(gmail_worker)
 
 
 @pytest.fixture
@@ -391,3 +399,564 @@ def test_admin_cannot_assign_nonmember_or_modify_foreign_hotel_staff(scenario):
         ).status_code
         == 404
     )
+
+
+def test_gmail_connection_permissions(scenario, monkeypatch):
+    client = scenario["client"]
+    actor = scenario["actor"]
+    hotels = scenario["hotels"]
+
+    # Configure test-only Google OAuth values
+    monkeypatch.setenv(
+        "GOOGLE_CLIENT_ID",
+        "test-google-client-id",
+    )
+    monkeypatch.setenv(
+        "GOOGLE_REDIRECT_URI",
+        "http://localhost:3000/api/v1/auth/google/callback",
+    )
+
+    # 1. Admin connects Gmail to their own hotel
+    response = client.get(
+        f"/api/v1/hotels/{hotels['a1']}/gmail/connect",
+        follow_redirects=False,
+    )
+
+    assert response.status_code in (302, 307)
+    assert response.headers["location"].startswith("https://accounts.google.com/")
+    assert response.cookies.get("gmail_oauth_state")
+
+    # 2. Employee cannot connect Gmail
+    actor.update(
+        org_id="org_alpha",
+        user_id="user_alpha_employee",
+        is_admin=False,
+    )
+
+    response = client.get(
+        f"/api/v1/hotels/{hotels['a1']}/gmail/connect",
+        follow_redirects=False,
+    )
+
+    assert response.status_code == 403
+
+    # 3. Admin cannot connect Gmail to another organization's hotel
+    actor.update(
+        org_id="org_alpha",
+        user_id="user_alpha_admin",
+        is_admin=True,
+    )
+
+    response = client.get(
+        f"/api/v1/hotels/{hotels['b1']}/gmail/connect",
+        follow_redirects=False,
+    )
+
+    assert response.status_code == 404
+
+
+def test_gmail_oauth_callback_rejects_invalid_expired_and_reused_state(
+    scenario,
+):
+    import hashlib
+    from datetime import UTC, datetime, timedelta
+    from uuid import uuid4
+
+    from sqlalchemy import select
+
+    from side_project_v1.app.db.models import GmailOAuthState
+
+    client = scenario["client"]
+    db = scenario["db"]
+    hotel_id = scenario["hotels"]["a1"]
+
+    callback_url = "/api/v1/auth/google/callback"
+
+    # 1. Reject an unknown OAuth state
+    unknown_state = uuid4().hex
+
+    client.cookies.set(
+        "gmail_oauth_state",
+        unknown_state,
+        path=callback_url,
+    )
+
+    response = client.get(
+        callback_url,
+        params={"code": "fake-code", "state": unknown_state},
+    )
+
+    assert response.status_code == 400
+    assert "Invalid OAuth state" in response.text
+
+    # 2. Create an expired OAuth state
+    expired_state = uuid4().hex
+    state_hash = hashlib.sha256(expired_state.encode()).hexdigest()
+
+    db.add(
+        GmailOAuthState(
+            state_hash=state_hash,
+            hotel_id=hotel_id,
+            clerk_org_id="org_alpha",
+            clerk_user_id="user_alpha_admin",
+            expires_at=datetime.now(UTC) - timedelta(minutes=1),
+        )
+    )
+    db.flush()
+
+    client.cookies.set(
+        "gmail_oauth_state",
+        expired_state,
+        path=callback_url,
+    )
+
+    response = client.get(
+        callback_url,
+        params={"code": "fake-code", "state": expired_state},
+    )
+
+    assert response.status_code == 400
+    assert "OAuth state expired" in response.text
+
+    # 3. The expired state must also be consumed
+    saved_state = db.scalar(
+        select(GmailOAuthState).where(GmailOAuthState.state_hash == state_hash)
+    )
+
+    assert saved_state is None
+
+    # 4. Reusing that state must fail
+    response = client.get(
+        callback_url,
+        params={"code": "fake-code", "state": expired_state},
+    )
+
+    assert response.status_code == 400
+    assert "Invalid OAuth state" in response.text
+
+
+def test_gmail_oauth_callback_rejects_invalid_expired_and_reused_state(
+    scenario,
+):
+    import hashlib
+    from datetime import UTC, datetime, timedelta
+    from uuid import uuid4
+
+    from sqlalchemy import select
+
+    from side_project_v1.app.db.models import GmailOAuthState
+
+    client = scenario["client"]
+    db = scenario["db"]
+    hotel_id = scenario["hotels"]["a1"]
+
+    callback_url = "/api/v1/auth/google/callback"
+
+    # 1. Reject an unknown OAuth state
+    unknown_state = uuid4().hex
+
+    client.cookies.set(
+        "gmail_oauth_state",
+        unknown_state,
+        path=callback_url,
+    )
+
+    response = client.get(
+        callback_url,
+        params={"code": "fake-code", "state": unknown_state},
+    )
+
+    assert response.status_code == 400
+    assert "Invalid OAuth state" in response.text
+
+    # 2. Create an expired OAuth state
+    expired_state = uuid4().hex
+    state_hash = hashlib.sha256(expired_state.encode()).hexdigest()
+
+    db.add(
+        GmailOAuthState(
+            state_hash=state_hash,
+            hotel_id=hotel_id,
+            clerk_org_id="org_alpha",
+            clerk_user_id="user_alpha_admin",
+            expires_at=datetime.now(UTC) - timedelta(minutes=1),
+        )
+    )
+    db.flush()
+
+    client.cookies.set(
+        "gmail_oauth_state",
+        expired_state,
+        path=callback_url,
+    )
+
+    response = client.get(
+        callback_url,
+        params={"code": "fake-code", "state": expired_state},
+    )
+
+    assert response.status_code == 400
+    assert "OAuth state expired" in response.text
+
+    # 3. The expired state must also be consumed
+    saved_state = db.scalar(
+        select(GmailOAuthState).where(GmailOAuthState.state_hash == state_hash)
+    )
+
+    assert saved_state is None
+
+    # 4. Reusing that state must fail
+    response = client.get(
+        callback_url,
+        params={"code": "fake-code", "state": expired_state},
+    )
+
+    assert response.status_code == 400
+    assert "Invalid OAuth state" in response.text
+
+
+def test_gmail_callback_allows_valid_admin(scenario, monkeypatch):
+    import hashlib
+    from datetime import UTC, datetime, timedelta
+    from types import SimpleNamespace
+    from uuid import uuid4
+
+    from sqlalchemy import select
+
+    from side_project_v1.app.db.models import (
+        GmailConnection,
+        GmailOAuthState,
+    )
+
+    client = scenario["client"]
+    db = scenario["db"]
+    hotel_id = scenario["hotels"]["a1"]
+
+    # 1. Create valid OAuth state
+    state = uuid4().hex
+    state_hash = hashlib.sha256(state.encode()).hexdigest()
+
+    db.add(
+        GmailOAuthState(
+            state_hash=state_hash,
+            hotel_id=hotel_id,
+            clerk_org_id="org_alpha",
+            clerk_user_id="user_alpha_admin",
+            expires_at=datetime.now(UTC) + timedelta(minutes=10),
+        )
+    )
+    db.flush()
+
+    # 2. Simulate Clerk confirming an active administrator
+    class FakeClerk:
+        def __init__(self, **kwargs):
+            self.organization_memberships = self
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def list(self, *, organization_id, user_id, limit):
+            assert organization_id == "org_alpha"
+            assert user_id == ["user_alpha_admin"]
+
+            return SimpleNamespace(
+                data=[
+                    SimpleNamespace(
+                        public_user_data=SimpleNamespace(user_id="user_alpha_admin"),
+                        role="org:admin",
+                    )
+                ]
+            )
+
+    monkeypatch.setattr(main_module, "Clerk", FakeClerk)
+
+    # 3. Mock Google APIs — no real Google requests
+    monkeypatch.setattr(
+        main_module,
+        "exchange_google_code",
+        lambda code: {
+            "access_token": "fake-access-token",
+            "refresh_token": "fake-refresh-token",
+        },
+    )
+
+    monkeypatch.setattr(
+        main_module,
+        "get_gmail_address",
+        lambda token: "test-hotel@gmail.com",
+    )
+
+    monkeypatch.setattr(
+        main_module,
+        "encrypt_refresh_token",
+        lambda token: "encrypted-test-token",
+    )
+
+    # 4. Complete OAuth callback
+    callback_url = "/api/v1/auth/google/callback"
+
+    client.cookies.set(
+        "gmail_oauth_state",
+        state,
+        path=callback_url,
+    )
+
+    response = client.get(
+        callback_url,
+        params={"code": "fake-code", "state": state},
+    )
+
+    # 5. Verify success
+    assert response.status_code == 200, response.text
+    assert response.json()["gmail_address"] == "test-hotel@gmail.com"
+
+    # 6. Verify Gmail connection was stored
+    connection = db.scalar(
+        select(GmailConnection).where(GmailConnection.hotel_id == hotel_id)
+    )
+
+    assert connection is not None
+    assert connection.gmail_address == "test-hotel@gmail.com"
+    assert connection.encrypted_refresh_token == "encrypted-test-token"
+
+    # 7. Verify OAuth state was consumed
+    remaining_state = db.scalar(
+        select(GmailOAuthState).where(GmailOAuthState.state_hash == state_hash)
+    )
+
+    assert remaining_state is None
+
+
+def test_gmail_disconnect_permissions(scenario, monkeypatch):
+    from cryptography.fernet import Fernet
+    from sqlalchemy import select
+
+    from side_project_v1.app.db.models import GmailConnection
+
+    client = scenario["client"]
+    actor = scenario["actor"]
+    hotels = scenario["hotels"]
+    db = scenario["db"]
+
+    # Create encrypted test credentials
+    key = Fernet.generate_key()
+    monkeypatch.setenv(
+        "GMAIL_TOKEN_ENCRYPTION_KEY",
+        key.decode(),
+    )
+
+    encrypted_token = Fernet(key).encrypt(b"test-refresh-token").decode()
+
+    db.add(
+        GmailConnection(
+            hotel_id=hotels["a1"],
+            gmail_address="test@gmail.com",
+            encrypted_refresh_token=encrypted_token,
+        )
+    )
+    db.flush()
+
+    revoked_tokens = []
+
+    def fake_revoke(token):
+        revoked_tokens.append(token)
+
+    monkeypatch.setattr(
+        main_module,
+        "revoke_google_refresh_token",
+        fake_revoke,
+    )
+
+    endpoint = f"/api/v1/hotels/{hotels['a1']}/gmail"
+
+    # 1. Employee cannot disconnect Gmail
+    actor.update(
+        org_id="org_alpha",
+        user_id="user_alpha_employee",
+        is_admin=False,
+    )
+
+    assert client.delete(endpoint).status_code == 403
+    assert revoked_tokens == []
+
+    # 2. Admin cannot disconnect another organization's Gmail
+    actor.update(
+        org_id="org_alpha",
+        user_id="user_alpha_admin",
+        is_admin=True,
+    )
+
+    foreign_endpoint = f"/api/v1/hotels/{hotels['b1']}/gmail"
+
+    assert client.delete(foreign_endpoint).status_code == 404
+    assert revoked_tokens == []
+
+    # 3. Admin can disconnect their own hotel's Gmail
+    response = client.delete(endpoint)
+
+    assert response.status_code == 200, response.text
+    assert revoked_tokens == ["test-refresh-token"]
+
+    # 4. Connection credentials must be deleted
+    connection = db.scalar(
+        select(GmailConnection).where(GmailConnection.hotel_id == hotels["a1"])
+    )
+
+    assert connection is None
+
+
+def test_gmail_disconnect_keeps_connection_if_revocation_fails(scenario, monkeypatch):
+    import httpx
+    from cryptography.fernet import Fernet
+    from sqlalchemy import select
+
+    from side_project_v1.app.db.models import GmailConnection
+
+    client = scenario["client"]
+    db = scenario["db"]
+    hotel_id = scenario["hotels"]["a1"]
+
+    # 1. Create a Gmail connection with test credentials
+    key = Fernet.generate_key()
+    monkeypatch.setenv(
+        "GMAIL_TOKEN_ENCRYPTION_KEY",
+        key.decode(),
+    )
+
+    encrypted_token = Fernet(key).encrypt(b"test-refresh-token").decode()
+
+    db.add(
+        GmailConnection(
+            hotel_id=hotel_id,
+            gmail_address="test@gmail.com",
+            encrypted_refresh_token=encrypted_token,
+        )
+    )
+    db.flush()
+
+    # 2. Simulate Google being unavailable
+    def fake_revoke(token):
+        assert token == "test-refresh-token"
+        raise httpx.ConnectError("Google unavailable")
+
+    monkeypatch.setattr(
+        main_module,
+        "revoke_google_refresh_token",
+        fake_revoke,
+    )
+
+    # 3. Attempt to disconnect
+    response = client.delete(f"/api/v1/hotels/{hotel_id}/gmail")
+
+    # 4. Verify the failure response
+    assert response.status_code == 502
+
+    # 5. Verify the Gmail connection still exists
+    db.expire_all()
+
+    connection = db.scalar(
+        select(GmailConnection).where(GmailConnection.hotel_id == hotel_id)
+    )
+
+    assert connection is not None
+    assert connection.encrypted_refresh_token == encrypted_token
+
+
+def test_worker_skips_hotel_after_gmail_disconnect(scenario, monkeypatch):
+    from contextlib import contextmanager
+
+    from cryptography.fernet import Fernet
+    from sqlalchemy import select
+
+    import importlib.util
+    from pathlib import Path
+
+    worker_path = Path(__file__).resolve().parents[1] / "scripts" / "gmail_worker.py"
+    spec = importlib.util.spec_from_file_location("gmail_worker_under_test", worker_path)
+    gmail_worker = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(gmail_worker)
+    from side_project_v1.app.db.models import GmailConnection
+
+    client = scenario["client"]
+    db = scenario["db"]
+    hotel_id = scenario["hotels"]["a1"]
+
+    # 1. Create a Gmail connection
+    key = Fernet.generate_key()
+    monkeypatch.setenv(
+        "GMAIL_TOKEN_ENCRYPTION_KEY",
+        key.decode(),
+    )
+
+    encrypted_token = Fernet(key).encrypt(b"test-refresh-token").decode()
+
+    db.add(
+        GmailConnection(
+            hotel_id=hotel_id,
+            gmail_address="worker-test@gmail.com",
+            encrypted_refresh_token=encrypted_token,
+        )
+    )
+    db.flush()
+
+    # 2. Make the worker use our test database session
+    test_engine = object()
+
+    monkeypatch.setattr(gmail_worker, "engine", test_engine)
+
+    @contextmanager
+    def fake_session(engine):
+        assert engine is test_engine
+        yield db
+
+    monkeypatch.setattr(gmail_worker, "Session", fake_session)
+
+    # 3. Track which hotels the worker processes
+    processed_hotels = []
+
+    def fake_process_gmail_inbox(*, session, hotel_id, max_messages):
+        assert session is db
+        processed_hotels.append(hotel_id)
+        return {"created": 0, "skipped": 0}
+
+    monkeypatch.setattr(
+        gmail_worker,
+        "process_gmail_inbox",
+        fake_process_gmail_inbox,
+    )
+
+    # 4. Before disconnection, worker processes hotel
+    gmail_worker.run_gmail_worker()
+
+    assert processed_hotels.count(hotel_id) == 1
+
+    # 5. Mock Google token revocation
+    def fake_revoke(token):
+        assert token == "test-refresh-token"
+
+    monkeypatch.setattr(
+        main_module,
+        "revoke_google_refresh_token",
+        fake_revoke,
+    )
+
+    # 6. Disconnect Gmail through the real API
+    response = client.delete(f"/api/v1/hotels/{hotel_id}/gmail")
+
+    assert response.status_code == 200, response.text
+
+    # 7. Verify connection is gone
+    connection = db.scalar(
+        select(GmailConnection).where(GmailConnection.hotel_id == hotel_id)
+    )
+
+    assert connection is None
+
+    # 8. Run the worker again
+    gmail_worker.run_gmail_worker()
+
+    # Hotel must not be processed again
+    assert processed_hotels.count(hotel_id) == 1

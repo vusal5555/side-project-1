@@ -803,7 +803,9 @@ export default function EnquiriesDashboard({
               </label>
               {isAdmin && (
                 <ConnectGmailButton
+                  key={`${activeOrgId ?? "none"}:${selectedHotelId ?? "all"}`}
                   hotelId={selectedHotelId}
+                  orgId={activeOrgId}
                   onChooseHotel={() => hotelSelectRef.current?.focus()}
                 />
               )}

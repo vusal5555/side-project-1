@@ -967,3 +967,96 @@ def google_callback(
     )
 
     return response
+
+
+def revoke_google_refresh_token(refresh_token: str) -> None:
+    """Revoke the hotel's Google OAuth access."""
+    with httpx.Client(timeout=10.0) as client:
+        response = client.post(
+            "https://oauth2.googleapis.com/revoke",
+            data={"token": refresh_token},
+        )
+        response.raise_for_status()
+
+
+@app.delete("/api/v1/hotels/{hotel_id}/gmail")
+def disconnect_gmail(
+    hotel_id: int,
+    session: Session = Depends(get_db),
+    org_id: str = Depends(require_org_admin),
+    user: OrganizationUser = Depends(require_organization_user),
+):
+    # 1. Verify administrator's organization
+    if user.org_id != org_id:
+        raise HTTPException(403, "Organization mismatch")
+
+    # 2. Verify hotel ownership
+    hotel = session.scalar(
+        select(Hotel).where(
+            Hotel.id == hotel_id,
+            Hotel.clerk_organization_id == org_id,
+        )
+    )
+
+    if hotel is None:
+        raise HTTPException(404, "Hotel not found")
+
+    # 3. Find Gmail connection
+    connection = session.scalar(
+        select(GmailConnection).where(GmailConnection.hotel_id == hotel_id)
+    )
+
+    if connection is None:
+        raise HTTPException(404, "Gmail connection not found")
+
+    # 4. Decrypt stored refresh token
+    try:
+        fernet = Fernet(os.environ["GMAIL_TOKEN_ENCRYPTION_KEY"].encode())
+        refresh_token = fernet.decrypt(
+            connection.encrypted_refresh_token.encode()
+        ).decode()
+    except Exception as exc:
+        raise HTTPException(500, "Could not decrypt Gmail credentials") from exc
+
+    # 5. Revoke Google access
+    try:
+        revoke_google_refresh_token(refresh_token)
+    except httpx.HTTPError as exc:
+        raise HTTPException(
+            502,
+            "Google revocation failed; Gmail remains connected",
+        ) from exc
+
+    # 6. Remove stored credentials
+    session.delete(connection)
+    session.commit()
+
+    return {"message": "Gmail disconnected successfully"}
+
+
+@app.get("/api/v1/hotels/{hotel_id}/gmail")
+def get_gmail_connection_status(
+    hotel_id: int,
+    session: Session = Depends(get_db),
+    org_id: str = Depends(require_org_admin),
+    user: OrganizationUser = Depends(require_organization_user),
+):
+    if user.org_id != org_id:
+        raise HTTPException(status_code=403, detail="Organization mismatch")
+
+    hotel_exists = session.scalar(
+        select(Hotel.id).where(
+            Hotel.id == hotel_id,
+            Hotel.clerk_organization_id == org_id,
+        )
+    )
+    if hotel_exists is None:
+        raise HTTPException(status_code=404, detail="Hotel not found")
+
+    gmail_connection = session.scalar(
+        select(GmailConnection).where(GmailConnection.hotel_id == hotel_id)
+    )
+    return {
+        "connected": gmail_connection is not None,
+        "gmail_address": (gmail_connection.gmail_address if gmail_connection else None),
+    }
