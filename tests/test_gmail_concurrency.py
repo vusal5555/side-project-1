@@ -23,6 +23,7 @@ def test_two_workers_cannot_claim_same_email(monkeypatch):
 
     engine = create_engine(url)
     message_id = f"concurrency_test_{uuid4().hex}"
+    hotel_id = None
 
     first_started = Event()
     release_first = Event()
@@ -110,20 +111,15 @@ def test_two_workers_cannot_claim_same_email(monkeypatch):
             assert record.status == "failed"
 
     finally:
-        # Remove our temporary test record
-        with Session(engine) as session:
-            session.execute(
-                delete(GmailProcessedMessage).where(
-                    GmailProcessedMessage.gmail_message_id == message_id,
+        if hotel_id is not None:
+            with Session(engine) as session:
+                session.execute(
+                    delete(GmailProcessedMessage).where(
+                        GmailProcessedMessage.hotel_id == hotel_id,
+                        GmailProcessedMessage.gmail_message_id == message_id,
+                    )
                 )
-            )
-            session.commit()
+                session.execute(delete(Hotel).where(Hotel.id == hotel_id))
+                session.commit()
 
         engine.dispose()
-
-        hotel = session.get(Hotel, hotel_id)
-
-        if hotel is not None:
-            session.delete(hotel)
-
-        session.commit()

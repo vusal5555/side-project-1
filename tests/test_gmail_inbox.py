@@ -18,7 +18,7 @@ def test_inbox_continues_after_failure(monkeypatch):
     # Simulate Gmail returning four messages
     monkeypatch.setattr(
         gmail_service,
-        "fetch_gmail_messages",
+        "fetch_gmail_message_ids",
         lambda session, hotel_id: [
             {"id": "already_saved"},
             {"id": "email_1"},

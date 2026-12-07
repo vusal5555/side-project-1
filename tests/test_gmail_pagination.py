@@ -57,7 +57,7 @@ def test_fetch_gmail_messages_follows_all_pages(monkeypatch):
         scalar=lambda stmt: SimpleNamespace(connected_at=cutoff_date)
     )
 
-    messages = gmail_service.fetch_gmail_messages(fake_session, hotel_id=7)
+    messages = gmail_service.fetch_gmail_message_ids(session=fake_session, hotel_id=7)
 
     assert [m["id"] for m in messages] == ["m1", "m2", "m3"]
     assert len(calls) == 2
@@ -98,4 +98,4 @@ def test_fetch_gmail_messages_empty_inbox(monkeypatch):
             connected_at=datetime(2026, 12, 1, tzinfo=UTC)
         )
     )
-    assert gmail_service.fetch_gmail_messages(fake_session, hotel_id=7) == []
+    assert gmail_service.fetch_gmail_message_ids(session=fake_session, hotel_id=7) == []

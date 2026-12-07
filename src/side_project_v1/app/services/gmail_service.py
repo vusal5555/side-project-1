@@ -1,13 +1,11 @@
 import base64
 import logging
 import os
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 
 import httpx
 from cryptography.fernet import Fernet
-from sqlalchemy import and_, or_, select, update
-from sqlalchemy.dialects.postgresql import insert
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from side_project_v1.app.db.models import (
@@ -15,19 +13,22 @@ from side_project_v1.app.db.models import (
     GmailConnection,
     GmailProcessedMessage,
 )
-from side_project_v1.app.services.enquiry_service import save_enquiry
+from side_project_v1.app.helpers.helpers import (
+    claim_gmail_message,
+    ensure_tracking_record,
+    extract_and_save_gmail_enquiry,
+    handle_gmail_processing_error,
+    mark_gmail_processed,
+    skip_if_enquiry_exists,
+)
 from side_project_v1.app.services.room_booking_agent import (
     RoomBooking,
     extract_room_bookings,
 )
 
 
-def get_gmail_access_token(
-    session: Session,
-    hotel_id: int,
-) -> str:
+def get_gmail_access_token(hotel_id: int, session: Session) -> str:
 
-    # 1. Find the hotel's Gmail connection
     connection = session.scalar(
         select(GmailConnection).where(GmailConnection.hotel_id == hotel_id)
     )
@@ -35,14 +36,13 @@ def get_gmail_access_token(
     if connection is None:
         raise ValueError("Hotel has no Gmail connection")
 
-    # 2. Decrypt the saved refresh token
     key = os.environ["GMAIL_TOKEN_ENCRYPTION_KEY"]
+
     fernet = Fernet(key.encode())
 
     refresh_token = fernet.decrypt(connection.encrypted_refresh_token.encode()).decode()
 
-    # 3. Request a new access token from Google
-    token_data = {
+    params = {
         "client_id": os.environ["GOOGLE_CLIENT_ID"],
         "client_secret": os.environ["GOOGLE_CLIENT_SECRET"],
         "refresh_token": refresh_token,
@@ -52,29 +52,25 @@ def get_gmail_access_token(
     with httpx.Client(timeout=10.0) as client:
         response = client.post(
             "https://oauth2.googleapis.com/token",
-            data=token_data,
+            data=params,
         )
         response.raise_for_status()
 
-    # 4. Return the new access token
     access_token = response.json().get("access_token")
 
     if not access_token:
-        raise RuntimeError("Google did not return an access token")
+        raise ValueError("Failed to refresh Gmail access token")
 
     return access_token
 
 
-def fetch_gmail_messages(
-    session: Session,
-    hotel_id: int,
-) -> list[dict]:
+def fetch_gmail_message_ids(hotel_id: int, session: Session) -> list[str]:
 
-    # 1. Get a valid Gmail access token
-    access_token = get_gmail_access_token(session, hotel_id)
+    access_token = get_gmail_access_token(hotel_id, session)
 
-    # 2. Prepare authorization
-    headers = {"Authorization": f"Bearer {access_token}"}
+    headers = {
+        "Authorization": f"Bearer {access_token}",
+    }
 
     connection = session.scalar(
         select(GmailConnection).where(GmailConnection.hotel_id == hotel_id)
@@ -83,33 +79,28 @@ def fetch_gmail_messages(
     if connection is None:
         raise ValueError("Hotel has no Gmail connection")
 
-    cutoff = int(connection.connected_at.timestamp())
-
     messages = []
     page_token = None
 
+    cutoff = int(connection.connected_at.timestamp())
+
     while True:
-        params = {
-            "maxResults": 100,
-            "q": f"in:inbox after:{cutoff}",
-        }
+        params = {"maxResults": 100, "q": f"in:inbox after:{cutoff}"}
+
         if page_token:
             params["pageToken"] = page_token
 
-        # 3. Request this page of message IDs (100 per request)
         with httpx.Client(timeout=10.0) as client:
             response = client.get(
                 "https://gmail.googleapis.com/gmail/v1/users/me/messages",
                 headers=headers,
                 params=params,
             )
-
             response.raise_for_status()
 
         data = response.json()
 
         messages.extend(data.get("messages", []))
-
         page_token = data.get("nextPageToken")
 
         if not page_token:
@@ -121,10 +112,13 @@ def fetch_gmail_messages(
 def extract_email_text(part: dict) -> str | None:
     if part.get("mimeType") == "text/plain":
         data = part.get("body", {}).get("data")
-
         if data:
-            decoded = base64.urlsafe_b64decode(data)
-            return decoded.decode("utf-8", errors="replace")
+            return base64.urlsafe_b64decode(data).decode("utf-8", errors="replace")
+
+    if part.get("mimeType") == "text/html":
+        data = part.get("body", {}).get("data")
+        if data:
+            return base64.urlsafe_b64decode(data).decode("utf-8", errors="replace")
 
     for child in part.get("parts", []):
         text = extract_email_text(child)
@@ -134,32 +128,28 @@ def extract_email_text(part: dict) -> str | None:
     return None
 
 
-def get_gmail_message(
-    session: Session,
-    hotel_id: int,
-    message_id: str,
-) -> str:
-    # 1. Get Gmail access token
-    access_token = get_gmail_access_token(session, hotel_id)
+def get_gmail_message(session: Session, hotel_id: int, message_id: str) -> dict:
+    access_token = get_gmail_access_token(hotel_id, session)
 
-    # 2. Retrieve the email from Google
+    headers = {
+        "Authorization": f"Bearer {access_token}",
+    }
+
     with httpx.Client(timeout=10.0) as client:
         response = client.get(
             f"https://gmail.googleapis.com/gmail/v1/users/me/messages/{message_id}",
-            headers={"Authorization": f"Bearer {access_token}"},
+            headers=headers,
             params={"format": "full"},
         )
-
         response.raise_for_status()
 
-    # 3. Extract email content
     message = response.json()
+
     email_text = extract_email_text(message["payload"])
 
     if not email_text:
-        raise ValueError("Email has no readable plain-text body")
+        raise ValueError("Email has no readable text or HTML body")
 
-    # Extract the email subject
     headers = message["payload"].get("headers", [])
 
     subject = next(
@@ -167,16 +157,15 @@ def get_gmail_message(
         "(No subject)",
     )
 
-    # Convert Gmail's timestamp to a Python date
     timestamp = int(message["internalDate"]) / 1000
 
     email_date = datetime.fromtimestamp(timestamp, UTC).date()
 
     return {
         "id": message["id"],
-        "subject": subject,
         "email": email_text,
         "email_date": email_date,
+        "subject": subject,
     }
 
 
@@ -210,93 +199,17 @@ def process_gmail_enquiry(
     message_id: str,
 ) -> dict:
 
-    max_attempts = 4  # Initial attempt + 3 retries
-    retry_delays = (60, 300, 900)
-    now = datetime.now(UTC)
+    # 1. Check whether the enquiry already exists
+    saved = skip_if_enquiry_exists(session, hotel_id, message_id)
 
-    # 1. Check for an already saved enquiry
-    existing = session.scalar(
-        select(Enquiry).where(
-            Enquiry.hotel_id == hotel_id,
-            Enquiry.gmail_message_id == message_id,
-        )
-    )
+    if saved is not None:
+        return saved
 
-    if existing is not None:
-        # Ensure the tracking record matches the saved enquiry
-        stmt = (
-            insert(GmailProcessedMessage)
-            .values(
-                hotel_id=hotel_id,
-                gmail_message_id=message_id,
-                status="processed",
-            )
-            .on_conflict_do_update(
-                constraint="uq_gmail_processed_message",
-                set_={
-                    "status": "processed",
-                    "next_retry_at": None,
-                    "lease_expires_at": None,
-                },
-            )
-        )
+    # 2. Create a tracking record
+    ensure_tracking_record(session, hotel_id, message_id)
 
-        session.execute(stmt)
-        session.commit()
-
-        return {
-            "status": "skipped",
-            "enquiry_id": existing.id,
-        }
-
-    # 2. Create a pending record if it doesn't exist
-    stmt = (
-        insert(GmailProcessedMessage)
-        .values(
-            hotel_id=hotel_id,
-            gmail_message_id=message_id,
-            status="pending",
-        )
-        .on_conflict_do_nothing(
-            constraint="uq_gmail_processed_message",
-        )
-    )
-
-    session.execute(stmt)
-    session.commit()
-
-    # 3. Atomically claim the message
-    claim = (
-        update(GmailProcessedMessage)
-        .where(
-            GmailProcessedMessage.hotel_id == hotel_id,
-            GmailProcessedMessage.gmail_message_id == message_id,
-            GmailProcessedMessage.attempt_count < max_attempts,
-            or_(
-                and_(
-                    GmailProcessedMessage.status.in_(["pending", "failed"]),
-                    or_(
-                        GmailProcessedMessage.next_retry_at.is_(None),
-                        GmailProcessedMessage.next_retry_at <= now,
-                    ),
-                ),
-                and_(
-                    GmailProcessedMessage.status == "processing",
-                    GmailProcessedMessage.lease_expires_at <= now,
-                ),
-            ),
-        )
-        .values(
-            status="processing",
-            attempt_count=GmailProcessedMessage.attempt_count + 1,
-            next_retry_at=None,
-            lease_expires_at=now + timedelta(minutes=10),
-        )
-        .returning(GmailProcessedMessage.attempt_count)
-    )
-
-    attempt = session.scalar(claim)
-    session.commit()
+    # 3. Claim the email for processing
+    attempt = claim_gmail_message(session, hotel_id, message_id)
 
     if attempt is None:
         return {
@@ -304,158 +217,32 @@ def process_gmail_enquiry(
             "reason": "Already processing, processed, or retry not due",
         }
 
-    # Pin the Gmail connection used by this attempt. A new connection to the
-    # same hotel must not let an old email be saved after disconnect/reconnect.
+    # 4. Get the current Gmail connection ID
     connection_id = session.scalar(
         select(GmailConnection.id).where(GmailConnection.hotel_id == hotel_id)
     )
 
-    # 4. Fetch, extract, and save the email
+    # 5. Extract and save the reservation
     try:
-        email = get_gmail_message(
-            session=session,
-            hotel_id=hotel_id,
-            message_id=message_id,
-        )
-
-        booking = extract_room_bookings(
-            email=email["email"],
-            email_date=email["email_date"],
-            subject=email["subject"],
-        )
-
-        # Serialize final save against another worker reclaiming an expired
-        # lease. A stale worker must not save after losing the claim.
-        current_claim = session.scalar(
-            select(GmailProcessedMessage.id)
-            .where(
-                GmailProcessedMessage.hotel_id == hotel_id,
-                GmailProcessedMessage.gmail_message_id == message_id,
-                GmailProcessedMessage.status == "processing",
-                GmailProcessedMessage.attempt_count == attempt,
-            )
-            .with_for_update()
-        )
-        if current_claim is None:
-            session.rollback()
-            return {"status": "skipped", "reason": "Processing lease taken over"}
-
-        # Lock the original connection through save_enquiry's transaction.
-        # If disconnect already deleted it, do not save a new enquiry.
-        active_connection = session.scalar(
-            select(GmailConnection.id)
-            .where(
-                GmailConnection.hotel_id == hotel_id,
-                GmailConnection.id == connection_id,
-            )
-            .with_for_update()
-        )
-        if active_connection is None:
-            session.execute(
-                update(GmailProcessedMessage)
-                .where(
-                    GmailProcessedMessage.hotel_id == hotel_id,
-                    GmailProcessedMessage.gmail_message_id == message_id,
-                    GmailProcessedMessage.status == "processing",
-                    GmailProcessedMessage.attempt_count == attempt,
-                )
-                .values(
-                    status="ignored",
-                    next_retry_at=None,
-                    lease_expires_at=None,
-                )
-            )
-            session.commit()
-            return {"status": "skipped", "reason": "Gmail disconnected"}
-
-        enquiry = save_enquiry(
-            session,
-            hotel_id,
-            email["email"],
-            email["email_date"],
-            booking,
-            gmail_message_id=message_id,
+        result = extract_and_save_gmail_enquiry(
+            session, hotel_id, message_id, attempt, connection_id
         )
 
     except Exception as exc:
-        session.rollback()
-
-        # Another worker may have saved this enquiry
-        existing = session.scalar(
-            select(Enquiry).where(
-                Enquiry.hotel_id == hotel_id,
-                Enquiry.gmail_message_id == message_id,
-            )
+        recovered = handle_gmail_processing_error(
+            session, hotel_id, message_id, attempt, exc
         )
 
-        if isinstance(exc, IntegrityError) and existing is not None:
-            session.execute(
-                update(GmailProcessedMessage)
-                .where(
-                    GmailProcessedMessage.hotel_id == hotel_id,
-                    GmailProcessedMessage.gmail_message_id == message_id,
-                )
-                .values(
-                    status="processed",
-                    next_retry_at=None,
-                    lease_expires_at=None,
-                )
-            )
-            session.commit()
+        if recovered is not None:
+            return recovered
 
-            return {
-                "status": "skipped",
-                "enquiry_id": existing.id,
-            }
-
-        # Calculate the next retry time
-        next_retry = None
-
-        if attempt < max_attempts:
-            delay = retry_delays[attempt - 1]
-            next_retry = datetime.now(UTC) + timedelta(seconds=delay)
-
-        # Mark this attempt as failed
-        session.execute(
-            update(GmailProcessedMessage)
-            .where(
-                GmailProcessedMessage.hotel_id == hotel_id,
-                GmailProcessedMessage.gmail_message_id == message_id,
-                GmailProcessedMessage.status == "processing",
-                GmailProcessedMessage.attempt_count == attempt,
-            )
-            .values(
-                status="failed",
-                next_retry_at=next_retry,
-                lease_expires_at=None,
-            )
-        )
-
-        session.commit()
         raise
 
-    # 5. Mark successful processing
-    session.execute(
-        update(GmailProcessedMessage)
-        .where(
-            GmailProcessedMessage.hotel_id == hotel_id,
-            GmailProcessedMessage.gmail_message_id == message_id,
-            GmailProcessedMessage.status == "processing",
-            GmailProcessedMessage.attempt_count == attempt,
-        )
-        .values(
-            status="processed",
-            next_retry_at=None,
-            lease_expires_at=None,
-        )
-    )
+    # 6. Mark successful processing
+    if result["status"] == "created":
+        mark_gmail_processed(session, hotel_id, message_id, attempt)
 
-    session.commit()
-
-    return {
-        "status": "created",
-        "enquiry_id": enquiry.id,
-    }
+    return result
 
 
 def process_gmail_inbox(
@@ -470,7 +257,7 @@ def process_gmail_inbox(
     logger = logging.getLogger(__name__)
 
     # 1. Fetch Gmail message IDs
-    messages = fetch_gmail_messages(session, hotel_id)
+    messages = fetch_gmail_message_ids(hotel_id=hotel_id, session=session)
 
     # 2. Find enquiries already saved for this hotel.
     saved_ids = set(
